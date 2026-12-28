@@ -1,77 +1,131 @@
-import os, requests
-from urllib.parse import quote
+import logging
+import os
+from typing import Dict, List
+
+import httpx
 from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-OPENROUTER_KEY = os.environ["OPENROUTER_API_KEY"]
-MODEL = "cognitivecomputations/dolphin3.0-mistral-24b:free"
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
 
-SYSTEM = "أنت مساعد ذكي ودود. جاوب بالعربية دائماً إلا إذا طلب المستخدم غير ذلك. كن مباشراً ومفيداً بدون محاضرات زائدة."
-history = {}
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini").strip()
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
-def ask_ai(user_id, text):
-    msgs = history.setdefault(user_id, [{"role": "system", "content": SYSTEM}])
-    msgs.append({"role": "user", "content": text})
-    try:
-        r = requests.post(
-            "https://openrouter.ai/api/v1/chat/completions",
-            headers={"Authorization": f"Bearer {OPENROUTER_KEY}"},
-            json={"model": MODEL, "messages": msgs[-21:]},
-            timeout=90,
-        )
-        data = r.json()
-        if "choices" in data:
-            reply = data["choices"][0]["message"]["content"]
-            msgs.append({"role": "assistant", "content": reply})
-            return reply
-        print(data)
-    except Exception as e:
-        print(e)
-    return "النموذج مشغول الحين، جرّب بعد شوية."
+SYSTEM_PROMPT = os.getenv(
+    "SYSTEM_PROMPT",
+    "أنت مساعد ذكي ومفيد. أجب بوضوح وباختصار وباللغة التي يكتب بها المستخدم.",
+)
 
-def translate(text):
-    try:
-        r = requests.get(
-            "https://translate.googleapis.com/translate_a/single",
-            params={"client": "gtx", "sl": "auto", "tl": "en", "dt": "t", "q": text},
-            timeout=20,
-        )
-        return "".join(part[0] for part in r.json()[0])
-    except Exception:
-        return text
+MAX_HISTORY = 20
+TELEGRAM_MAX_LEN = 4096
 
-async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "أهلاً بك 👋\n"
-        "ارسل أي سؤال وأجاوبك.\n"
-        "/img وصف الصورة: أرسم لك صورة\n"
-        "/clear: مسح ذاكرة المحادثة"
+user_histories: Dict[int, List[Dict[str, str]]] = {}
+
+
+async def ask_openrouter(messages: List[Dict[str, str]]) -> str:
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": OPENROUTER_MODEL,
+        "messages": messages,
+    }
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        response = await client.post(OPENROUTER_URL, headers=headers, json=payload)
+
+    if response.status_code != 200:
+        raise ValueError(f"خطأ من OpenRouter ({response.status_code}): {response.text}")
+
+    data = response.json()
+    choices = data.get("choices") or []
+    if not choices:
+        return ""
+    return (choices[0].get("message", {}).get("content") or "").strip()
+
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    await update.message.reply_text("أهلاً بك! أرسل سؤالك وسأجيبك فوراً. استخدم /reset لبدء محادثة جديدة.")
+
+
+async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    user_histories.pop(update.effective_user.id, None)
+    await update.message.reply_text("تم مسح سجل المحادثة. يمكنك البدء من جديد.")
+
+
+async def send_long_message(update: Update, text: str) -> None:
+    if not update.message:
+        return
+    if not text:
+        await update.message.reply_text("لم يصل رد من النموذج، حاول مرة أخرى.")
+        return
+
+    for i in range(0, len(text), TELEGRAM_MAX_LEN):
+        await update.message.reply_text(text[i : i + TELEGRAM_MAX_LEN])
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.message.text or not update.effective_user:
+        return
+
+    user_id = update.effective_user.id
+    user_text = update.message.text.strip()
+
+    history = user_histories.setdefault(user_id, [])
+    history.append({"role": "user", "content": user_text})
+    if len(history) > MAX_HISTORY:
+        history = history[-MAX_HISTORY:]
+        user_histories[user_id] = history
+
+    await context.bot.send_chat_action(
+        chat_id=update.effective_chat.id, action="typing"
     )
 
-async def clear(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    history.pop(update.effective_user.id, None)
-    await update.message.reply_text("تم مسح الذاكرة ✅")
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
+    try:
+        reply_text = await ask_openrouter(messages)
+        if reply_text:
+            history.append({"role": "assistant", "content": reply_text})
+        await send_long_message(update, reply_text)
 
-async def img(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    prompt = " ".join(ctx.args)
-    if not prompt:
-        await update.message.reply_text("اكتب وصف بعد الأمر، مثال:\n/img قط فوق سطح بيت يمني وقت الغروب")
-        return
-    await update.message.reply_text("جاري رسم الصورة 🎨")
-    english = translate(prompt)
-    url = f"https://image.pollinations.ai/prompt/{quote(english)}?width=1024&height=1024&nologo=true"
-    await update.message.reply_photo(photo=url, caption=prompt)
+    except ValueError as err:
+        await update.message.reply_text(str(err))
+    except Exception as err:
+        logger.exception("Error while handling message: %s", err)
+        await update.message.reply_text("حدث خطأ أثناء الاتصال بالنموذج، حاول مرة أخرى لاحقاً.")
 
-async def chat(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    reply = ask_ai(update.effective_user.id, update.message.text)
-    await update.message.reply_text(reply)
 
-app = Application.builder().token(BOT_TOKEN).build()
-app.add_handler(CommandHandler("start", start))
-app.add_handler(CommandHandler("help", start))
-app.add_handler(CommandHandler("clear", clear))
-app.add_handler(CommandHandler("img", img))
-app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))
-print("Bot is running...")
-app.run_polling()
+def main() -> None:
+    if not TELEGRAM_TOKEN:
+        raise RuntimeError("Missing TELEGRAM_TOKEN environment variable.")
+    if not OPENROUTER_API_KEY:
+        raise RuntimeError("Missing OPENROUTER_API_KEY environment variable.")
+
+    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("reset", reset_command))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+
+    logger.info("Bot is running...")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
